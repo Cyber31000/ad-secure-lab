@@ -155,6 +155,15 @@
   .btn:active { transform: scale(.98); }
   .btn.primary { background: var(--text); color: var(--bg); border-color: transparent; }
   .btn:disabled { opacity: .4; cursor: default; }
+  .reset { display: grid; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .reset .reset-title { font-size: 13px; color: var(--text); }
+  .reset input[type="password"] { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); outline: 0; transition: border-color 150ms var(--ease); }
+  .reset input[type="password"]:focus { border-color: var(--accent); }
+  .reset .check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); cursor: pointer; }
+  .reset .check input { accent-color: var(--accent); margin: 0; }
+  .reset .note { font-size: 12px; line-height: 16px; color: var(--text-3); }
+  .reset .note.bad { color: var(--neg); }
+  .reset .actions { margin-top: 4px; }
 
   .cards { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
   .server-head { display: flex; align-items: center; gap: 12px; padding: 20px 20px 0; }
@@ -540,9 +549,13 @@
     renderDetail();
   }
 
+  let resetFor = null;
   function renderDetail() {
     const u = users.find((x) => x.sam === selection);
     if (!u) { $("#user-detail").innerHTML = `<div class="role">Aucun compte sélectionné</div>`; return; }
+    if (resetFor && resetFor !== u.sam) resetFor = null;
+    // Le rafraîchissement automatique ne doit pas effacer un mot de passe en cours de saisie
+    if (resetFor && $("#reset-form")) return;
     const [led, label] = etatLabel[u.etat];
     const locked = u.etat === "verrouille";
     let lockRows = "";
@@ -568,8 +581,62 @@
       </dl>
       <div class="actions">
         <button class="btn ${locked ? "primary" : ""}" id="unlock" ${locked ? "" : "disabled"}>Déverrouiller</button>
-        <button class="btn" data-toast>Nouveau mot de passe</button>
-      </div>`;
+        <button class="btn" id="pw-open" ${resetFor ? "disabled" : ""}>Nouveau mot de passe</button>
+      </div>
+      ${resetFor ? resetForm(u, locked) : ""}`;
+  }
+
+  // Réinitialisation du mot de passe
+  function rulesText() {
+    if (!policy) return "La stratégie du domaine s'applique.";
+    return `${policy.minLength} caractères minimum${policy.complexity ? ", 3 types parmi majuscules, minuscules, chiffres et symboles" : ""}.`;
+  }
+  function resetForm(u, locked) {
+    return `<form class="reset" id="reset-form" autocomplete="off" novalidate>
+      <div class="reset-title">Nouveau mot de passe pour <span class="mono">${esc(u.sam)}</span></div>
+      <input type="password" id="pw1" placeholder="Nouveau mot de passe" aria-label="Nouveau mot de passe" autocomplete="new-password" maxlength="256">
+      <input type="password" id="pw2" placeholder="Confirmer" aria-label="Confirmer le mot de passe" autocomplete="new-password" maxlength="256">
+      <label class="check"><input type="checkbox" id="pw-must" checked>Changer à la prochaine connexion</label>
+      <div class="note" id="pw-note">${rulesText()}${locked ? " Le compte restera verrouillé : déverrouille-le aussi." : ""}</div>
+      <div class="actions">
+        <button type="submit" class="btn primary" id="pw-submit">Réinitialiser</button>
+        <button type="button" class="btn" id="pw-cancel">Annuler</button>
+      </div>
+    </form>`;
+  }
+  function checkPassword(p1, p2, u) {
+    if (!p1) return "Saisis un mot de passe.";
+    if (p1 !== p2) return "Les deux saisies ne correspondent pas.";
+    if (policy && p1.length < policy.minLength) return `Trop court : ${p1.length} caractères sur ${policy.minLength}.`;
+    if (policy && policy.complexity) {
+      const kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(p1)).length;
+      if (kinds < 3) return "Il faut au moins 3 types de caractères parmi majuscules, minuscules, chiffres et symboles.";
+      if (p1.toLowerCase().includes(u.sam.toLowerCase())) return "Le mot de passe ne doit pas contenir l'identifiant du compte.";
+    }
+    return "";
+  }
+  async function submitReset() {
+    const u = users.find((x) => x.sam === resetFor);
+    if (!u) return;
+    const note = $("#pw-note"), btn = $("#pw-submit");
+    const p1 = $("#pw1").value, p2 = $("#pw2").value;
+    const problem = checkPassword(p1, p2, u);
+    if (problem) { note.textContent = problem; note.classList.add("bad"); return; }
+    btn.disabled = true;
+    btn.textContent = "Réinitialisation…";
+    try {
+      const r = await api("/api/reset", { sam: u.sam, password: p1, mustChange: $("#pw-must").checked });
+      if (!r.ok) throw new Error("refusé par la stratégie du domaine (longueur, complexité ou historique)");
+      resetFor = null;
+      toast(`Mot de passe de ${u.sam} réinitialisé${r.mustChange ? ", à changer à la prochaine connexion" : ""}`);
+      renderDetail();
+      await Promise.all([load("users"), load("alerts")]);
+    } catch (e) {
+      note.textContent = `Échec : ${e.message}`;
+      note.classList.add("bad");
+      btn.disabled = false;
+      btn.textContent = "Réinitialiser";
+    }
   }
 
   async function unlock(btn) {
@@ -597,6 +664,8 @@
       case 4767: return { ...base, sev: "low", what: `Compte déverrouillé par ${e.subject || "?"}` };
       case 4771: return { ...base, sev: "mid", what: e.status === "0x18" ? `Mot de passe erroné${e.caller ? ` depuis ${plain(e.caller)}` : ""}` : `Pré-authentification Kerberos refusée (${e.status})` };
       case 4625: return { ...base, sev: "mid", what: `Échec d'ouverture de session${e.caller && e.caller !== "-" ? ` depuis ${plain(e.caller)}` : ""}` };
+      case 4724: return { ...base, sev: "low", what: `Mot de passe réinitialisé par ${e.subject || "?"}` };
+      case 4723: return { ...base, sev: "low", what: "Mot de passe changé par l'utilisateur" };
       case 4720: return { ...base, sev: "low", what: `Compte créé par ${e.subject || "?"}` };
       case 4726: return { ...base, sev: "mid", what: `Compte supprimé par ${e.subject || "?"}` };
       default:   return { ...base, sev: "mid", who: "", what: `${e.member || "Un membre"} ajouté à ${e.target} par ${e.subject || "?"}` };
@@ -795,10 +864,16 @@
   document.addEventListener("click", (e) => {
     if (e.target.closest("[data-toast]")) toast("Pas encore relié au lab");
     if (e.target.id === "unlock") unlock(e.target);
+    if (e.target.id === "pw-open") { resetFor = selection; renderDetail(); $("#pw1").focus(); }
+    if (e.target.id === "pw-cancel") { resetFor = null; renderDetail(); }
     const t = e.target.closest(".toggle");
     if (t) t.setAttribute("aria-checked", t.getAttribute("aria-checked") !== "true");
     const s = e.target.closest("[data-step]");
     if (s) { const o = $("#seuil"); o.textContent = Math.min(10, Math.max(3, +o.textContent + +s.dataset.step)); }
+  });
+
+  document.addEventListener("submit", (e) => {
+    if (e.target.id === "reset-form") { e.preventDefault(); submitReset(); }
   });
 
   window.addEventListener("hashchange", route);

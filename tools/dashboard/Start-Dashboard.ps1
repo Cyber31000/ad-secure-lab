@@ -15,9 +15,10 @@
       GET  /api/gpo       GPO et strategie de mots de passe du domaine
       GET  /api/alerts    evenements Security des 7 derniers jours sur DC01
       POST /api/unlock    {"sam":"l.petit"} -> Unlock-ADAccount
+      POST /api/reset     {"sam","password","mustChange"} -> Set-ADAccountPassword -Reset
 
-    Le POST exige le jeton anti-CSRF injecte dans la page et une origine
-    http://localhost:<port>. Chaque deverrouillage est journalise dans la
+    Les POST exigent le jeton anti-CSRF injecte dans la page et une origine
+    http://localhost:<port>. Chaque action est journalisee (sans le mot de passe) dans la
     console et dans dashboard-audit.log.
 
 .PARAMETER DomainController
@@ -43,7 +44,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root      = $PSScriptRoot
-$AuditLog  = Join-Path $Root "dashboard-audit.log"
+$AuditLog  = Join-Path $Root $(if ($Demo) { "dashboard-audit-demo.log" } else { "dashboard-audit.log" })
 $Origin    = "http://localhost:$Port"
 $Utf8      = New-Object System.Text.UTF8Encoding($false)
 
@@ -92,13 +93,35 @@ $Remote.unlock = {
     ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $after.SamAccountName; lockedOut = [bool]$after.LockedOut })
 }
 
+$Remote.reset = {
+    param($Sam, [securestring]$Password, [bool]$MustChange)
+    $base = (Get-ADDomain).DistinguishedName
+    $user = Get-ADUser -Identity $Sam
+    if ($user.DistinguishedName -notlike "*,OU=Users,OU=LAB,$base") {
+        throw "Compte hors de OU=Users,OU=LAB"
+    }
+    try {
+        Set-ADAccountPassword -Identity $user -Reset -NewPassword $Password
+    } catch [Microsoft.ActiveDirectory.Management.ADPasswordComplexityException] {
+        # Refus de la strategie de mots de passe : renvoye tel quel a la page
+        return ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $user.SamAccountName; ok = $false; reason = "policy" })
+    }
+    Set-ADUser -Identity $user -ChangePasswordAtLogon $MustChange
+    ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $user.SamAccountName; ok = $true; mustChange = $MustChange })
+}
+
 $Remote.dcs = {
+    # Le compte est passe explicitement : interroger un autre DC depuis la
+    # session WinRM est un second saut, sans identifiants sinon (double hop).
+    param([pscredential]$Cred)
+    $auth = @{}
+    if ($Cred) { $auth.Credential = $Cred }
     $dcs = @(Get-ADDomainController -Filter * | Sort-Object Name)
     $out = foreach ($dc in $dcs) {
         $repl = @()
         $reachable = $true
         try {
-            $repl = @(Get-ADReplicationPartnerMetadata -Target $dc.HostName -Partition * -ErrorAction Stop | ForEach-Object {
+            $repl = @(Get-ADReplicationPartnerMetadata -Target $dc.HostName -Partition * @auth -ErrorAction Stop | ForEach-Object {
                 [ordered]@{
                     source      = ($_.Partner -replace '^CN=NTDS Settings,CN=([^,]+),.*$', '$1')
                     partition   = $_.Partition
@@ -150,8 +173,9 @@ $Remote.gpo = {
 $Remote.alerts = {
     # 4740 verrouillage, 4767 deverrouillage, 4771 pre-auth Kerberos refusee,
     # 4625 echec d'ouverture, 4720/4726 compte cree/supprime,
-    # 4728/4732/4756 ajout a un groupe de securite
-    $ids = 4740, 4767, 4771, 4625, 4720, 4726, 4728, 4732, 4756
+    # 4728/4732/4756 ajout a un groupe de securite,
+    # 4723/4724 mot de passe change par l'utilisateur / reinitialise
+    $ids = 4740, 4767, 4771, 4625, 4720, 4726, 4728, 4732, 4756, 4723, 4724
     $events = @(Get-WinEvent -MaxEvents 200 -ErrorAction SilentlyContinue -FilterHashtable @{
         LogName = "Security"; Id = $ids; StartTime = (Get-Date).AddDays(-7)
     })
@@ -177,8 +201,9 @@ $Remote.alerts = {
 # ---------------------------------------------------------------------------
 # Donnees fictives pour -Demo (meme forme que les vraies)
 # ---------------------------------------------------------------------------
-$DemoState = @{ locked = @{ "l.petit" = $true } }
-function Get-DemoJson([string]$Name, $Arg) {
+$DemoState = @{ locked = @{ "l.petit" = $true }; resets = @() }
+function Get-DemoJson([string]$Name, [object[]]$ArgList) {
+    $Arg = if ($ArgList) { $ArgList[0] } else { $null }
     $now = [DateTime]::UtcNow
     $iso = { param($m) $now.AddMinutes(-$m).ToString("o") }
     switch ($Name) {
@@ -202,6 +227,16 @@ function Get-DemoJson([string]$Name, $Arg) {
         "unlock" {
             $DemoState.locked[$Arg] = $false
             return ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $Arg; lockedOut = $false })
+        }
+        "reset" {
+            # Imite la strategie du lab : 14 caracteres et 3 types sur 4
+            $pw = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ArgList[1]))
+            $kinds = @('[a-z]', '[A-Z]', '[0-9]', '[^A-Za-z0-9]' | Where-Object { $pw -cmatch $_ }).Count
+            if ($pw.Length -lt 14 -or $kinds -lt 3) {
+                return ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $Arg; ok = $false; reason = "policy" })
+            }
+            $DemoState.resets += $Arg
+            return ConvertTo-Json -Compress -InputObject ([ordered]@{ sam = $Arg; ok = $true; mustChange = [bool]$ArgList[2] })
         }
         "dcs" {
             $parts = "DC=lab,DC=local", "CN=Configuration,DC=lab,DC=local", "CN=Schema,CN=Configuration,DC=lab,DC=local"
@@ -234,6 +269,9 @@ function Get-DemoJson([string]$Name, $Arg) {
                 [ordered]@{ id = 4771; time = & $iso 1100; dc = "DC01"; target = "e.durand"; status = "0x18"; caller = "::ffff:192.168.56.20" }
                 [ordered]@{ id = 4728; time = & $iso 1900; dc = "DC01"; target = "GS-IT"; subject = "Administrator"; member = "Thomas Garnier" }
             )
+            foreach ($sam in $DemoState.resets) {
+                $list = @([ordered]@{ id = 4724; time = & $iso 0; dc = "DC01"; target = $sam; subject = "Administrator" }) + $list
+            }
             foreach ($sam in @($DemoState.locked.Keys)) {
                 if (-not $DemoState.locked[$sam]) {
                     $list = @([ordered]@{ id = 4767; time = & $iso 0; dc = "DC01"; target = $sam; subject = "Administrator" }) + $list
@@ -248,15 +286,14 @@ function Get-DemoJson([string]$Name, $Arg) {
 # Session WinRM vers le DC, recreee si elle tombe
 # ---------------------------------------------------------------------------
 $script:Session = $null
-function Invoke-Dc([string]$Name, $Arg) {
-    if ($Demo) { return Get-DemoJson $Name $Arg }
+function Invoke-Dc([string]$Name, [object[]]$ArgList) {
+    if ($Demo) { return Get-DemoJson $Name $ArgList }
     if (-not $script:Session -or $script:Session.State -ne "Opened") {
         if ($script:Session) { Remove-PSSession $script:Session -ErrorAction SilentlyContinue }
         $script:Session = New-PSSession -ComputerName $DomainController -Credential $Credential
     }
-    $argList = @()
-    if ($null -ne $Arg) { $argList = @($Arg) }
-    return Invoke-Command -Session $script:Session -ScriptBlock $Remote[$Name] -ArgumentList $argList
+    if (-not $ArgList) { $ArgList = @() }
+    return Invoke-Command -Session $script:Session -ScriptBlock $Remote[$Name] -ArgumentList $ArgList
 }
 
 function Write-Audit([string]$Line) {
@@ -299,28 +336,52 @@ function Invoke-Request($Ctx) {
             }
             "/favicon.ico" { $Ctx.Response.StatusCode = 204; $Ctx.Response.Close(); return }
             { $_ -in "/api/users", "/api/dcs", "/api/gpo", "/api/alerts" } {
-                return Send-Response $Ctx 200 (Invoke-Dc $path.Substring(5))
+                $extra = if ($path -eq "/api/dcs") { $Credential } else { $null }
+                return Send-Response $Ctx 200 (Invoke-Dc $path.Substring(5) $extra)
             }
         }
         return Send-Error $Ctx 404 "Introuvable"
     }
 
-    if ($req.HttpMethod -eq "POST" -and $path -eq "/api/unlock") {
+    if ($req.HttpMethod -eq "POST" -and $path -in "/api/unlock", "/api/reset") {
         if ($req.Headers["Origin"] -ne $Origin)                 { return Send-Error $Ctx 403 "Origine refusee" }
         if ($req.Headers["X-CSRF-Token"] -ne $CsrfToken)       { return Send-Error $Ctx 403 "Jeton invalide" }
         if ($req.ContentType -notlike "application/json*")     { return Send-Error $Ctx 415 "JSON attendu" }
         if ($req.ContentLength64 -gt 1024)                     { return Send-Error $Ctx 413 "Requete trop longue" }
         $reader = New-Object IO.StreamReader($req.InputStream, $Utf8)
-        try { $sam = ($reader.ReadToEnd() | ConvertFrom-Json).sam } catch { $sam = $null } finally { $reader.Close() }
+        try { $body = $reader.ReadToEnd() | ConvertFrom-Json } catch { $body = $null } finally { $reader.Close() }
+        $sam = $body.sam
         if ($sam -isnot [string] -or $sam -notmatch '^[A-Za-z0-9._-]{1,20}$') { return Send-Error $Ctx 400 "Identifiant invalide" }
+        $who = if ($Demo) { "demo" } else { $Credential.UserName }
 
+        if ($path -eq "/api/unlock") {
+            try {
+                $json = Invoke-Dc "unlock" @($sam)
+                Write-Audit "UNLOCK $sam par $who : OK"
+                return Send-Response $Ctx 200 $json
+            } catch {
+                Write-Audit "UNLOCK $sam : ECHEC $($_.Exception.Message)"
+                throw
+            }
+        }
+
+        # Reinitialisation : le mot de passe n'est jamais journalise
+        if ($body.password -isnot [string] -or $body.password.Length -lt 1 -or $body.password.Length -gt 256) {
+            return Send-Error $Ctx 400 "Mot de passe invalide"
+        }
+        $secure = ConvertTo-SecureString $body.password -AsPlainText -Force
+        $body.password = $null
+        $mustChange = $body.mustChange -eq $true
         try {
-            $json = Invoke-Dc "unlock" $sam
-            Write-Audit "UNLOCK $sam par $(if ($Demo) { 'demo' } else { $Credential.UserName }) : OK"
+            $json = Invoke-Dc "reset" @($sam, $secure, $mustChange)
+            $state = if (($json | ConvertFrom-Json).ok) { "OK" } else { "REFUSE par la strategie" }
+            Write-Audit "RESET $sam par $who (changement a la connexion : $mustChange) : $state"
             return Send-Response $Ctx 200 $json
         } catch {
-            Write-Audit "UNLOCK $sam : ECHEC $($_.Exception.Message)"
+            Write-Audit "RESET $sam : ECHEC $($_.Exception.Message)"
             throw
+        } finally {
+            $secure.Dispose()
         }
     }
 
